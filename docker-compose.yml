@@ -1,0 +1,20 @@
+services:
+  edge-nginx:
+    build: ./edge-nginx
+    ports:
+      - "8080:8080"
+    depends_on:
+      - web-rbac
+
+  web-rbac:
+    build: ./web-rbac
+    environment:
+      - FORECAST_URL=http://ml-forecast:8001/predict
+    depends_on:
+      - ml-forecast
+
+  ml-forecast:
+    build: ./ml-forecast
+    read_only: true
+    tmpfs:
+      - /tmp
