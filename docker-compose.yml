@@ -10,11 +10,34 @@ services:
     build: ./web-rbac
     environment:
       - FORECAST_URL=http://ml-forecast:8001/predict
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=insulin_saas
+      - DB_USER=app_user
+      - DB_PASSWORD=change_me_local
     depends_on:
       - ml-forecast
+      - postgres
 
   ml-forecast:
     build: ./ml-forecast
     read_only: true
     tmpfs:
       - /tmp
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=insulin_saas
+      - POSTGRES_USER=app_user
+      - POSTGRES_PASSWORD=change_me_local
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_user -d insulin_saas"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

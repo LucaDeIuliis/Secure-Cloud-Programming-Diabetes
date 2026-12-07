@@ -1,0 +1,254 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: insulin-saas
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+  namespace: insulin-saas
+type: Opaque
+stringData:
+  DB_NAME: insulin_saas
+  DB_USER: app_user
+  DB_PASSWORD: "SOSTITUIRE_CON_PASSWORD_SICURA_CLOUD"
+---
+# --- ZONE 3: CORE DATA (PostgreSQL) ---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: insulin-saas
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+      zone: zone-3-data
+  template:
+    metadata:
+      labels:
+        app: postgres
+        zone: zone-3-data
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: DB_NAME
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: DB_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: DB_PASSWORD
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: insulin-saas
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+# --- ZONE 2A: WEB & RBAC ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-rbac
+  namespace: insulin-saas
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web-rbac
+      zone: zone-2a-web
+  template:
+    metadata:
+      labels:
+        app: web-rbac
+        zone: zone-2a-web
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: web-rbac
+          image: ghcr.io/TUO-UTENTE/insulin-web-rbac:latest
+          ports:
+            - containerPort: 8000
+          env:
+            - name: FORECAST_URL
+              value: "http://ml-forecast:8001/predict"
+            - name: DB_HOST
+              value: "postgres"
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: DB_NAME
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: DB_PASSWORD
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-rbac
+  namespace: insulin-saas
+spec:
+  selector:
+    app: web-rbac
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+# --- ZONE 2B: STATELESS COMPUTE / ML FORECAST ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ml-forecast
+  namespace: insulin-saas
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ml-forecast
+      zone: zone-2b-pool
+  template:
+    metadata:
+      labels:
+        app: ml-forecast
+        zone: zone-2b-pool
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: ml-forecast
+          image: ghcr.io/TUO-UTENTE/insulin-ml-forecast:latest
+          ports:
+            - containerPort: 8001
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: tmp-dir
+              mountPath: /tmp
+      volumes:
+        - name: tmp-dir
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ml-forecast
+  namespace: insulin-saas
+spec:
+  selector:
+    app: ml-forecast
+  ports:
+    - port: 8001
+      targetPort: 8001
+---
+# --- NETWORK POLICIES (Micro-segmentazione East-West & Egress Block) ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ml-forecast-isolation
+  namespace: insulin-saas
+spec:
+  podSelector:
+    matchLabels:
+      zone: zone-2b-pool
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              zone: zone-2a-web
+      ports:
+        - protocol: TCP
+          port: 8001
+  egress: [] # Blocca tutto il traffico in uscita da Zone 2B
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-isolation
+  namespace: insulin-saas
+spec:
+  podSelector:
+    matchLabels:
+      zone: zone-3-data
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              zone: zone-2a-web
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# --- KEDA SCALEDOBJECT (Elasticità Zone 2B: 05:50 warm-up / 06:00-22:00) ---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ml-forecast-scaler
+  namespace: insulin-saas
+spec:
+  scaleTargetRef:
+    name: ml-forecast
+  minReplicaCount: 0
+  maxReplicaCount: 10
+  triggers:
+    - type: cron
+      metadata:
+        timezone: Europe/Rome
+        start: 50 5 * * *
+        end: 0 22 * * *
+        desiredReplicas: "2"
+    - type: cpu
+      metricType: Utilization
+      metadata:
+        value: "70"

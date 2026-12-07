@@ -1,11 +1,38 @@
 import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 import httpx
-
-app = FastAPI(title="Web & RBAC Service")
+import psycopg
 
 FORECAST_URL = os.getenv("FORECAST_URL", "http://ml-forecast:8001/predict")
+DB_CONNINFO = (
+    f"host={os.getenv('DB_HOST', 'localhost')} "
+    f"port={os.getenv('DB_PORT', '5432')} "
+    f"dbname={os.getenv('DB_NAME', 'insulin_saas')} "
+    f"user={os.getenv('DB_USER', 'app_user')} "
+    f"password={os.getenv('DB_PASSWORD', '')}"
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with psycopg.connect(DB_CONNINFO, autocommit=True) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS forecasts (
+                id SERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                carbs_grams REAL NOT NULL,
+                current_glucose REAL NOT NULL,
+                projected_glucose REAL NOT NULL,
+                risk_class TEXT NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            );
+        """)
+    yield
+
+
+app = FastAPI(title="Web & RBAC Service", lifespan=lifespan)
 
 
 class CarbInput(BaseModel):
@@ -27,8 +54,8 @@ async def request_forecast(
     if x_user_role not in {"patient", "doctor", "admin"}:
         raise HTTPException(status_code=403, detail="Invalid role")
 
-    # Nota: log operativo privo di valori clinici e dati personali (GDPR Art. 9)
-    print(f"Forecast request received for role={x_user_role}")
+    # Igiene log GDPR Art. 9: nessun dato clinico o identificativo nei log
+    print(f"Forecast request processed for role={x_user_role}")
 
     async with httpx.AsyncClient(timeout=3.0) as client:
         response = await client.post(
@@ -40,4 +67,21 @@ async def request_forecast(
             },
         )
         response.raise_for_status()
-        return response.json()
+        result = response.json()
+
+    with psycopg.connect(DB_CONNINFO, autocommit=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO forecasts (user_id, carbs_grams, current_glucose, projected_glucose, risk_class)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (
+                x_user_id,
+                payload.carbs_grams,
+                payload.current_glucose_mg_dl,
+                result["projected_glucose_mg_dl"],
+                result["risk_class"],
+            ),
+        )
+
+    return result
