@@ -16,8 +16,10 @@ services:
       - DB_USER=app_user
       - DB_PASSWORD=change_me_local
     depends_on:
-      - ml-forecast
-      - postgres
+      ml-forecast:
+        condition: service_started
+      postgres:
+        condition: service_healthy
 
   ml-forecast:
     build: ./ml-forecast
